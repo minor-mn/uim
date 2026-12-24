@@ -73,6 +73,8 @@ curl -fsSL https://raw.githubusercontent.com/minor-mn/uim/main/scripts/uninstall
 
 [fm-ee2e](https://github.com/minor-mn/fm-ee2e-swift) の中で動かすと、ローカルと SSH の先（2段目も）の uim どうしで、コピーした内容を `p` で貼れます。
 
+ほかの端末でも、同じマシンの uim どうしなら貼れます。SSH の先とのあいだでは、[ciphr-sshc](https://github.com/minor-mn/ciphr-sshc) でつないだときに貼れます（ふつうの `ssh` では貼れません）。
+
 ## 文字コードと改行コード
 
 ファイルを開くときに判定し、保存するときは開いたときと同じ文字コード・改行コード・BOM で書き戻します。今のファイルの状態は、画面の一番下の行の右端に `UTF-8 / LF` のように出ます。
@@ -161,7 +163,9 @@ dart build cli -t bin/uim.dart
 ### fm-ee2e の外で動かしたとき
 
 - uim は起動時に `get` を1回送って、返事が来るかで fm-ee2e の中かどうかを確かめます。
-- 2秒以内に返事がなければ外とみなし、以後は `set` も `get` も送らず、自分のレジスタだけを使います。普通の端末で `p` を押しても待ちません。
+- 2秒以内に返事がなければ外とみなし、以後は `set` も `get` も送らず、`~/.local/state/uim/register` のファイルを使います（`lib/register_file.dart`）。ヤンクのたびに `line|char;<Base64>` を書き、`p` のたびに読むので、同じマシンの uim どうしで受け渡せます。ファイルは本人だけが読めます。
+- [ciphr-sshc](https://github.com/minor-mn/ciphr-sshc) は、SSH の先の uim が送った `set` と `get` に、fm-ee2e の代わりに手元の同じファイルで答えます。ciphr-sshc の外側の端末が答えるとき（fm-ee2e の中や、SSH の2段目）は、そのまま通します。
+- 外とみなしたあとは、普通の端末で `p` を押しても待ちません。
 - `p` を押してから2秒たっても返事がないときも、自分のレジスタから貼ります（`bin/uim.dart` のタイマーと `registerTimedOut`）。問い合わせごとに番号を振り、古い問い合わせのタイマーが新しい待ちを打ち切らないようにしています。
 
 ### 大きさの上限

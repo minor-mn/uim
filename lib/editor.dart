@@ -7,6 +7,7 @@ import 'encoding.dart';
 import 'highlight.dart';
 import 'history.dart';
 import 'positions.dart';
+import 'register_file.dart';
 import 'substitute.dart';
 import 'terminal.dart';
 import 'width.dart';
@@ -101,6 +102,7 @@ class Editor {
   final Colors _colors;
   final History _history;
   final Positions _positions;
+  final RegisterFile _registerFile = RegisterFile.forUser();
   final Highlighter? _highlighter;
 
   /// The lines last given to [_highlighter]. Lines are immutable, so
@@ -198,6 +200,9 @@ class Editor {
   /// Number of the latest request to the shared register, which
   /// [registerTimedOut] is called with.
   int registerRequest = 0;
+
+  /// The latest yank could not be written to the file.
+  bool _registerFileFailed = false;
 
   /// `p` is waiting for the shared register; keys meanwhile are queued.
   bool _waitingForRegister = false;
@@ -1126,10 +1131,11 @@ class Editor {
     send?.call('\x1b]7520;get\x07');
   }
 
-  /// `p`: pastes the shared register if the terminal has one, as it holds
-  /// the latest yank of any uim; otherwise this uim's own register.
+  /// `p`: pastes the shared register, as it holds the latest yank of any uim:
+  /// that of the terminal if it has one, otherwise that in the file.
   void _requestPaste() {
     if (send == null || sharedRegister == false) {
+      _readRegisterFile();
       _paste();
       return;
     }
@@ -1148,7 +1154,9 @@ class Editor {
   void registerTimedOut(int request) {
     if (request != registerRequest) return;
     sharedRegister ??= false;
-    if (_waitingForRegister) _finishPaste();
+    if (!_waitingForRegister) return;
+    if (sharedRegister == false) _readRegisterFile();
+    _finishPaste();
   }
 
   void _finishPaste() {
@@ -1159,20 +1167,30 @@ class Editor {
     }
   }
 
-  /// Sets the register and, unless the terminal has no shared register,
-  /// shares it.
+  /// Keeps this uim's own register if the file is empty or does not hold its
+  /// latest yank.
+  void _readRegisterFile() {
+    if (_registerFileFailed) return;
+    final contents = _registerFile.read();
+    if (contents == null) return;
+    _register = _decodeRegister(contents) ?? _register;
+  }
+
+  /// Sets the register and shares it, with the terminal and in the file until
+  /// it is known whether the terminal has a shared register.
   void _setRegister(_Register register) {
     _register = register;
-    final send = this.send;
-    if (send == null || sharedRegister == false) return;
     final lines = register.parts.map(String.fromCharCodes);
     final text = register.linewise
         ? lines.map((l) => '$l\n').join()
         : lines.join('\n');
-    send(
-      '\x1b]7520;set;${register.linewise ? 'line' : 'char'};'
-      '${base64Encode(utf8.encode(text))}\x07',
-    );
+    final contents =
+        '${register.linewise ? 'line' : 'char'};'
+        '${base64Encode(utf8.encode(text))}';
+    if (sharedRegister != true) {
+      _registerFileFailed = !_registerFile.write(contents);
+    }
+    if (sharedRegister != false) send?.call('\x1b]7520;set;$contents\x07');
   }
 
   /// Decodes a reply (`line;Base64`, `char;Base64` or `empty`); null if it is
