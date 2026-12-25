@@ -25,23 +25,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dart-lang/setup-dart@v1
-        with:
-          sdk: 3.11.6
-
-      # tree-sitter と各言語の文法（C）は、hook/build.dart がここでコンパイルする。
+      # uim 本体と、tree-sitter・各言語の文法・libregexp（third_party）を、1つの実行ファイルにする。
       - name: Build
-        run: |
-          dart pub get
-          dart build cli -t bin/uim.dart
+        run: make -j4
 
-      # bundle（bin/uim と lib/）と、~/.config/uim に置く color.json5 と、それらを置く install.sh を
+      # 実行ファイル（uim/bin/uim）と、~/.config/uim に置く color.json5 と、それらを置く install.sh を
       # 1つのフォルダーにまとめる。install.sh が releases/latest/download/uim-<OS>-<CPU>.tar.gz から
       # 取れるよう、名前にバージョンを入れない。
       - name: Archive
         run: |
-          mkdir uim
-          cp -R build/cli/*/bundle uim/uim
+          mkdir -p uim/uim/bin
+          cp build/uim uim/uim/bin/uim
           cp config/color.json5 scripts/install.sh uim/
           tar -czf uim-${{ matrix.name }}.tar.gz uim
 

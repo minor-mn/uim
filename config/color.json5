@@ -4,7 +4,7 @@
 // keep these defaults, so you can also keep only the keys you change.
 //
 // Keys are capture names used by the tree-sitter highlight queries, except
-// the "search." keys at the top.
+// the "cursor." and "search." keys at the top.
 // Values:
 //   "#ff8000"         a 24-bit color (the background color for keys ending
 //                     in ".background")
@@ -16,6 +16,9 @@
 //   null              same as the parent name, which is the name without its
 //                     last ".part" ("keyword.return" -> "keyword")
 {
+  // Character under the cursor
+  "cursor.foreground": "#000000",
+
   // Text matching the last / search (:noh hides it until the next search)
   "search.foreground": "#ddddff",
   "search.background": "#111122",
