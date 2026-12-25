@@ -1,5 +1,4 @@
-# Dart（lib/src/*.g.dart は生成物だが、ビルドに要るので入れる）
-.dart_tool/
+# ビルド（src/*.g.c は生成物だが、ビルドに要るので入れる）
 /build/
 
 # Claude Code の作業用
