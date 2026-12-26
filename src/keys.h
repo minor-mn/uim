@@ -50,4 +50,12 @@ typedef struct {
 bool key_parser_feed(KeyParser *parser, const char *data, size_t len,
                      Keys *keys);
 
+/// Whether `parser` holds an unfinished Esc sequence that should become
+/// KEY_ESC if nothing completes it before the Esc timeout.
+bool key_parser_pending_esc(const KeyParser *parser);
+
+/// Treats the unfinished Esc at the start of `parser` as KEY_ESC and parses
+/// anything buffered after it.
+void key_parser_flush_esc(KeyParser *parser, Keys *keys);
+
 #endif

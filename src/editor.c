@@ -21,10 +21,11 @@
 typedef enum { MODE_NORMAL, MODE_INSERT, MODE_VISUAL, MODE_COMMAND, MODE_CONFIRM } Mode;
 
 /// A line of text as Unicode code points. Lines are never changed, so buffer
-/// snapshots share them, counting their users.
+/// diffs share them, counting their users.
 typedef struct {
   int refs;
   int len;
+  int utf8_len;
   uint32_t cp[];
 } Line;
 
@@ -43,9 +44,22 @@ typedef struct {
   bool linewise;
 } Register;
 
+/// One changed span of lines: at row `at` (in the buffer after the change),
+/// `before` was replaced by `after`.
+typedef struct {
+  int at;
+  Lines before, after;
+  int after_n;
+} Hunk;
+
+typedef struct {
+  Hunk *v;
+  int n, cap;
+} Hunks;
+
 typedef struct {
   int id;
-  Lines before, after;
+  Hunks hunks;
   Pos cursor_before, cursor_after;
 } Change;
 
@@ -61,8 +75,7 @@ typedef struct {
   Regex *regex;
   /// Row of the match, and the last row of the range.
   int row, last_row;
-  /// Buffer and cursor before the command, for the undo entry.
-  Lines before;
+  /// Cursor before the command, for the undo entry.
   Pos cursor_before;
   /// UTF-16 offset in `row` to look for the next match from.
   int from;
@@ -85,6 +98,11 @@ struct Editor {
   Lines lines;
   /// Goes up with every change of `lines`.
   long version;
+  /// Total UTF-8 bytes of `lines` (with a trailing LF per line) and a cached
+  /// row offset, for O(1) incremental edits to the syntax tree.
+  size_t total_bytes;
+  int cached_row;
+  size_t cached_byte;
 
   /// Whether the file was empty (or did not exist) when loaded. A buffer of
   /// one empty line is then written as an empty file, as vim does.
@@ -136,9 +154,10 @@ struct Editor {
   int count;
   Register *reg;
 
-  /// Buffer and cursor when insert mode started, for the undo entry.
-  Lines insert_before;
-  Pos insert_cursor;
+  /// Active change being recorded across one or more buffer splices.
+  bool recording;
+  Hunks pending_hunks;
+  Pos pending_cursor;
 
   /// Line given an indent by Enter in insert mode with nothing typed on it
   /// since, whose indent is removed again on leaving it; -1 for none.
@@ -194,6 +213,7 @@ static Line *line_join(const uint32_t *a, int an, const uint32_t *b, int bn,
   if (an) memcpy(l->cp, a, (size_t)an * sizeof *a);
   if (bn) memcpy(l->cp + an, b, (size_t)bn * sizeof *b);
   if (cn) memcpy(l->cp + an + bn, c, (size_t)cn * sizeof *c);
+  l->utf8_len = (int)utf8_encoded_len(l->cp, (size_t)len);
   return l;
 }
 
@@ -238,7 +258,21 @@ static Lines lines_slice(const Lines *l, int from, int to) {
   return copy;
 }
 
-static Lines lines_copy(const Lines *l) { return lines_slice(l, 0, l->n); }
+static void lines_append_slice(Lines *dst, const Lines *src, int from, int to) {
+  if (to <= from) return;
+  lines_reserve(dst, dst->n + (to - from));
+  for (int i = from; i < to; i++) dst->v[dst->n++] = line_ref(src->v[i]);
+}
+
+static void lines_append_owned(Lines *dst, Lines *src) {
+  if (src->n > 0) {
+    lines_reserve(dst, dst->n + src->n);
+    memcpy(dst->v + dst->n, src->v, (size_t)src->n * sizeof *src->v);
+    dst->n += src->n;
+  }
+  free(src->v);
+  *src = (Lines){0};
+}
 
 /// Replaces `count` lines at `at` by the `n` lines of `ins`, which are then
 /// owned by `l`.
@@ -251,17 +285,14 @@ static void lines_splice(Lines *l, int at, int count, Line **ins, int n) {
   l->n += n - count;
 }
 
-static bool lines_equal(const Lines *a, const Lines *b) {
-  if (a->n != b->n) return false;
-  for (int i = 0; i < a->n; i++) {
-    const Line *x = a->v[i], *y = b->v[i];
-    if (x == y) continue;
-    if (x->len != y->len) return false;
-    if (memcmp(x->cp, y->cp, (size_t)x->len * sizeof x->cp[0]) != 0) {
-      return false;
-    }
-  }
-  return true;
+static bool line_same(const Line *x, const Line *y) {
+  if (x == y) return true;
+  if (x->len != y->len) return false;
+  return memcmp(x->cp, y->cp, (size_t)x->len * sizeof x->cp[0]) == 0;
+}
+
+static size_t line_doc_bytes(const Line *l) {
+  return (size_t)l->utf8_len + 1;
 }
 
 static void line_utf16(const Line *l, U16 *out) {
@@ -303,20 +334,153 @@ static int first_non_blank(const Line *l) {
 
 // The buffer.
 
-static void buf_set(Editor *e, int row, Line *line) {
-  lines_splice(&e->lines, row, 1, &line, 1);
-  e->version++;
+static void record_splice(Hunks *h, const Lines *buf, int s_at, int s_count,
+                          int ins_n) {
+  int s_end = s_at + s_count;
+  int delta = ins_n - s_count;
+  int lo = 0, hi = h->n;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (h->v[mid].at + h->v[mid].after_n < s_at) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  int first = lo;
+  int last = first;
+  while (last < h->n && h->v[last].at <= s_end) last++;
+
+  if (first == last) {
+    if (h->n == h->cap) {
+      h->cap = h->cap ? h->cap * 2 : 8;
+      h->v = xrealloc(h->v, (size_t)h->cap * sizeof *h->v);
+    }
+    memmove(h->v + first + 1, h->v + first,
+            (size_t)(h->n - first) * sizeof *h->v);
+    h->v[first] = (Hunk){
+        .at = s_at,
+        .before = lines_slice(buf, s_at, s_end),
+        .after = {0},
+        .after_n = ins_n,
+    };
+    h->n++;
+  } else if (last == first + 1 && s_at >= h->v[first].at &&
+             s_end <= h->v[first].at + h->v[first].after_n) {
+    h->v[first].after_n += delta;
+  } else {
+    int u_start = imin(s_at, h->v[first].at);
+    int u_end = imax(s_end, h->v[last - 1].at + h->v[last - 1].after_n);
+    Lines merged = {0};
+    lines_append_slice(&merged, buf, u_start, h->v[first].at);
+    lines_append_owned(&merged, &h->v[first].before);
+    for (int k = first + 1; k < last; k++) {
+      int prev_end = h->v[k - 1].at + h->v[k - 1].after_n;
+      lines_append_slice(&merged, buf, prev_end, h->v[k].at);
+      lines_append_owned(&merged, &h->v[k].before);
+    }
+    int tail_start = h->v[last - 1].at + h->v[last - 1].after_n;
+    lines_append_slice(&merged, buf, tail_start, u_end);
+
+    h->v[first].at = u_start;
+    h->v[first].before = merged;
+    h->v[first].after_n = (u_end - u_start) + delta;
+    if (last > first + 1) {
+      memmove(h->v + first + 1, h->v + last,
+              (size_t)(h->n - last) * sizeof *h->v);
+      h->n -= last - (first + 1);
+    }
+  }
+  for (int k = first + 1; k < h->n; k++) h->v[k].at += delta;
 }
 
 static void buf_splice(Editor *e, int at, int count, Line **ins, int n) {
+  if (e->recording) record_splice(&e->pending_hunks, &e->lines, at, count, n);
+
+  int dist_start = at;
+  int dist_cache = abs(at - e->cached_row);
+  int dist_end = e->lines.n - at;
+  size_t at_byte;
+  if (dist_cache <= dist_start && dist_cache <= dist_end) {
+    at_byte = e->cached_byte;
+    while (e->cached_row < at) {
+      at_byte += line_doc_bytes(e->lines.v[e->cached_row++]);
+    }
+    while (e->cached_row > at) {
+      at_byte -= line_doc_bytes(e->lines.v[--e->cached_row]);
+    }
+  } else if (dist_start <= dist_end) {
+    at_byte = 0;
+    for (int i = 0; i < at; i++) at_byte += line_doc_bytes(e->lines.v[i]);
+  } else {
+    at_byte = e->total_bytes;
+    for (int i = e->lines.n; i > at; i--) {
+      at_byte -= line_doc_bytes(e->lines.v[i - 1]);
+    }
+  }
+
+  size_t old_bytes = 0;
+  for (int i = 0; i < count; i++) {
+    old_bytes += line_doc_bytes(e->lines.v[at + i]);
+  }
+  size_t new_bytes = 0;
+  for (int i = 0; i < n; i++) new_bytes += line_doc_bytes(ins[i]);
+
+  if (e->highlighter) {
+    if (count == 1 && n == 1) {
+      const Line *old_l = e->lines.v[at], *new_l = ins[0];
+      int pre = 0;
+      while (pre < old_l->len && pre < new_l->len &&
+             old_l->cp[pre] == new_l->cp[pre]) {
+        pre++;
+      }
+      if (pre > 0 && is_hi_surrogate(old_l->cp[pre - 1])) pre--;
+      int suf = 0;
+      while (suf < old_l->len - pre && suf < new_l->len - pre &&
+             old_l->cp[old_l->len - 1 - suf] ==
+                 new_l->cp[new_l->len - 1 - suf]) {
+        suf++;
+      }
+      if (suf > 0 && is_lo_surrogate(old_l->cp[old_l->len - suf])) suf--;
+      if (pre < old_l->len || pre < new_l->len) {
+        size_t pre_b = utf8_encoded_len(old_l->cp, (size_t)pre);
+        size_t suf_b =
+            utf8_encoded_len(old_l->cp + (old_l->len - suf), (size_t)suf);
+        size_t old_end_col = (size_t)old_l->utf8_len - suf_b;
+        size_t new_end_col = (size_t)new_l->utf8_len - suf_b;
+        TSInputEdit edit = {
+            .start_byte = (uint32_t)(at_byte + pre_b),
+            .old_end_byte = (uint32_t)(at_byte + old_end_col),
+            .new_end_byte = (uint32_t)(at_byte + new_end_col),
+            .start_point = {(uint32_t)at, (uint32_t)pre_b},
+            .old_end_point = {(uint32_t)at, (uint32_t)old_end_col},
+            .new_end_point = {(uint32_t)at, (uint32_t)new_end_col},
+        };
+        highlighter_edit(e->highlighter, &edit);
+      }
+    } else if (count > 0 || n > 0) {
+      TSInputEdit edit = {
+          .start_byte = (uint32_t)at_byte,
+          .old_end_byte = (uint32_t)(at_byte + old_bytes),
+          .new_end_byte = (uint32_t)(at_byte + new_bytes),
+          .start_point = {(uint32_t)at, 0},
+          .old_end_point = {(uint32_t)(at + count), 0},
+          .new_end_point = {(uint32_t)(at + n), 0},
+      };
+      highlighter_edit(e->highlighter, &edit);
+    }
+  }
+
+  e->total_bytes = e->total_bytes - old_bytes + new_bytes;
+  e->cached_row = at + n;
+  e->cached_byte = at_byte + new_bytes;
+
   lines_splice(&e->lines, at, count, ins, n);
   e->version++;
 }
 
-static void buf_restore(Editor *e, const Lines *snapshot) {
-  lines_free(&e->lines);
-  e->lines = lines_copy(snapshot);
-  e->version++;
+static void buf_set(Editor *e, int row, Line *line) {
+  buf_splice(e, row, 1, &line, 1);
 }
 
 static Line *cur_line(const Editor *e) { return e->lines.v[e->row]; }
@@ -430,6 +594,15 @@ static void selection(const Editor *e, Pos *s, Pos *t) {
 
 // Undo.
 
+static void hunks_free(Hunks *h) {
+  for (int i = 0; i < h->n; i++) {
+    lines_free(&h->v[i].before);
+    lines_free(&h->v[i].after);
+  }
+  free(h->v);
+  *h = (Hunks){0};
+}
+
 static void changes_push(Changes *list, Change change) {
   if (list->n == list->cap) {
     list->cap = list->cap ? list->cap * 2 : 16;
@@ -439,10 +612,7 @@ static void changes_push(Changes *list, Change change) {
 }
 
 static void changes_clear(Changes *list) {
-  for (int i = 0; i < list->n; i++) {
-    lines_free(&list->v[i].before);
-    lines_free(&list->v[i].after);
-  }
+  for (int i = 0; i < list->n; i++) hunks_free(&list->v[i].hunks);
   list->n = 0;
 }
 
@@ -452,13 +622,81 @@ static int current_id(const Editor *e) {
 
 static bool modified(const Editor *e) { return current_id(e) != e->saved_id; }
 
-/// Adds the change from `before` (which is then owned by the undo list) to
-/// the buffer as it is now.
-static void record(Editor *e, Lines before, Pos cursor_before) {
-  Change change = {e->next_id++, before, lines_copy(&e->lines), cursor_before,
-                   {e->row, e->col}};
+static void begin_change(Editor *e) {
+  hunks_free(&e->pending_hunks);
+  e->pending_cursor = (Pos){e->row, e->col};
+  e->recording = true;
+}
+
+static void cancel_change(Editor *e) {
+  hunks_free(&e->pending_hunks);
+  e->recording = false;
+}
+
+/// Finalizes the active change and adds it to the undo list if any line
+/// differs from before.
+static void commit_change(Editor *e) {
+  e->recording = false;
+  Hunks *h = &e->pending_hunks;
+  int out = 0;
+  for (int i = 0; i < h->n; i++) {
+    Hunk *hk = &h->v[i];
+    Lines after = lines_slice(&e->lines, hk->at, hk->at + hk->after_n);
+    int pre = 0;
+    while (pre < hk->before.n && pre < after.n &&
+           line_same(hk->before.v[pre], after.v[pre])) {
+      pre++;
+    }
+    int suf = 0;
+    while (hk->before.n - suf > pre && after.n - suf > pre &&
+           line_same(hk->before.v[hk->before.n - 1 - suf],
+                     after.v[after.n - 1 - suf])) {
+      suf++;
+    }
+    int bn = hk->before.n - pre - suf;
+    int an = after.n - pre - suf;
+    if (bn == 0 && an == 0) {
+      lines_free(&hk->before);
+      lines_free(&after);
+      continue;
+    }
+    if (pre > 0 || suf > 0) {
+      Lines tb = lines_slice(&hk->before, pre, hk->before.n - suf);
+      Lines ta = lines_slice(&after, pre, after.n - suf);
+      lines_free(&hk->before);
+      lines_free(&after);
+      hk->before = tb;
+      after = ta;
+    }
+    hk->at += pre;
+    hk->after = after;
+    hk->after_n = an;
+    h->v[out++] = *hk;
+  }
+  h->n = out;
+  if (out == 0) {
+    hunks_free(h);
+    return;
+  }
+  Change change = {
+      .id = e->next_id++,
+      .hunks = *h,
+      .cursor_before = e->pending_cursor,
+      .cursor_after = {e->row, e->col},
+  };
+  *h = (Hunks){0};
   changes_push(&e->undo, change);
   changes_clear(&e->redo);
+}
+
+static void apply_lines(Editor *e, int at, int delete_count, const Lines *ins) {
+  Line **copy = NULL;
+  if (ins->n > 0) {
+    copy = xmalloc((size_t)ins->n * sizeof *copy);
+    for (int i = 0; i < ins->n; i++) copy[i] = line_ref(ins->v[i]);
+  }
+  buf_splice(e, at, delete_count, copy, ins->n);
+  free(copy);
 }
 
 static void undo_change(Editor *e) {
@@ -468,7 +706,10 @@ static void undo_change(Editor *e) {
   }
   Change c = e->undo.v[--e->undo.n];
   changes_push(&e->redo, c);
-  buf_restore(e, &c.before);
+  for (int i = c.hunks.n - 1; i >= 0; i--) {
+    const Hunk *hk = &c.hunks.v[i];
+    apply_lines(e, hk->at, hk->after.n, &hk->before);
+  }
   set_cursor(e, c.cursor_before.row, c.cursor_before.col);
 }
 
@@ -479,7 +720,10 @@ static void redo_change(Editor *e) {
   }
   Change c = e->redo.v[--e->redo.n];
   changes_push(&e->undo, c);
-  buf_restore(e, &c.after);
+  for (int i = 0; i < c.hunks.n; i++) {
+    const Hunk *hk = &c.hunks.v[i];
+    apply_lines(e, hk->at, hk->before.n, &hk->after);
+  }
   set_cursor(e, c.cursor_after.row, c.cursor_after.col);
 }
 
@@ -695,8 +939,7 @@ static void delete_selection(Editor *e) {
   Pos s, t;
   selection(e, &s, &t);
   set_register(e, selected_text(e, s, t), false);
-  Lines before = lines_copy(&e->lines);
-  Pos cursor_before = {e->row, e->col};
+  begin_change(e);
   const Line *first = e->lines.v[s.row];
   const Line *last = e->lines.v[t.row];
   int head = imin(s.col, first->len);
@@ -716,7 +959,7 @@ static void delete_selection(Editor *e) {
   buf_splice(e, s.row, count, &joined, 1);
   e->mode = MODE_NORMAL;
   set_cursor(e, s.row, s.col);
-  record(e, before, cursor_before);
+  commit_change(e);
   int n = t.row - s.row + 1;
   if (n == 1) {
     info(e, "1 line deleted");
@@ -730,8 +973,7 @@ static void delete_selection(Editor *e) {
 static void delete_lines(Editor *e, int count) {
   int end = count > e->lines.n ? e->lines.n : imin(e->row + count, e->lines.n);
   set_register(e, lines_slice(&e->lines, e->row, end), true);
-  Lines before = lines_copy(&e->lines);
-  Pos cursor_before = {e->row, e->col};
+  begin_change(e);
   buf_splice(e, e->row, end - e->row, NULL, 0);
   if (e->lines.n == 0) {
     Line *empty = line_new(NULL, 0);
@@ -747,7 +989,7 @@ static void delete_lines(Editor *e, int count) {
   }
   int row = imin(e->row, e->lines.n - 1);
   set_cursor(e, row, first_non_blank(e->lines.v[row]));
-  record(e, before, cursor_before);
+  commit_change(e);
 }
 
 /// `x`: deletes the character under the cursor into the register, as vim
@@ -758,13 +1000,12 @@ static void delete_char(Editor *e) {
   Lines parts = {0};
   lines_push(&parts, line_new(l->cp + e->col, 1));
   set_register(e, parts, false);
-  Lines before = lines_copy(&e->lines);
-  Pos cursor_before = {e->row, e->col};
+  begin_change(e);
   buf_set(e, e->row,
           line_join(l->cp, e->col, l->cp + e->col + 1, l->len - e->col - 1,
                     NULL, 0));
   set_cursor(e, e->row, e->col);
-  record(e, before, cursor_before);
+  commit_change(e);
 }
 
 /// Inserts `parts` (text separated by newlines) at `at` and returns the
@@ -797,8 +1038,7 @@ static void paste(Editor *e) {
     error(e, "E353: Nothing in register \"");
     return;
   }
-  Lines before = lines_copy(&e->lines);
-  Pos cursor_before = {e->row, e->col};
+  begin_change(e);
   if (reg->linewise) {
     Line **ins = xmalloc((size_t)reg->parts.n * sizeof *ins);
     for (int i = 0; i < reg->parts.n; i++) ins[i] = line_ref(reg->parts.v[i]);
@@ -815,7 +1055,7 @@ static void paste(Editor *e) {
       set_cursor(e, e->row, at);
     }
   }
-  record(e, before, cursor_before);
+  commit_change(e);
 }
 
 static void set_cmdline(Editor *e, const uint32_t *text, size_t len);
@@ -842,11 +1082,10 @@ static void paste_text(Editor *e, const uint32_t *text, size_t len) {
     case MODE_NORMAL: {
       e->pending_op = 0;
       e->has_count = false;
-      Lines before = lines_copy(&e->lines);
-      Pos cursor_before = {e->row, e->col};
-      Pos end = insert_text(e, cursor_before, &parts);
+      begin_change(e);
+      Pos end = insert_text(e, (Pos){e->row, e->col}, &parts);
       set_cursor(e, end.row, end.col - 1);
-      record(e, before, cursor_before);
+      commit_change(e);
       break;
     }
     case MODE_COMMAND:
@@ -862,9 +1101,7 @@ static void paste_text(Editor *e, const uint32_t *text, size_t len) {
 // Insert mode.
 
 static void start_insert(Editor *e, int col) {
-  lines_free(&e->insert_before);
-  e->insert_before = lines_copy(&e->lines);
-  e->insert_cursor = (Pos){e->row, e->col};
+  begin_change(e);
   e->mode = MODE_INSERT;
   clear_message(e);
   set_cursor(e, e->row, col);
@@ -887,12 +1124,7 @@ static void leave_insert(Editor *e) {
   drop_auto_indent(e);
   e->mode = MODE_NORMAL;
   set_cursor(e, e->row, e->col - 1);
-  if (!lines_equal(&e->insert_before, &e->lines)) {
-    record(e, e->insert_before, e->insert_cursor);
-    e->insert_before = (Lines){0};
-  } else {
-    lines_free(&e->insert_before);
-  }
+  commit_change(e);
 }
 
 static void insert_key(Editor *e, const Key *key) {
@@ -1141,7 +1373,6 @@ static void start_search(Editor *e, const uint32_t *text, size_t len) {
 static void confirm_free(Confirm *c) {
   if (!c) return;
   substitute_free(c->sub);
-  lines_free(&c->before);
   u16_free(&c->text);
   free(c->caps);
   free(c);
@@ -1161,16 +1392,15 @@ static void finish_confirm(Editor *e) {
   e->mode = MODE_NORMAL;
   if (!c->found) {
     set_cursor(e, c->cursor_before.row, c->cursor_before.col);
+    cancel_change(e);
     error(e, "E486: Pattern not found: %s", regex_pattern(c->regex));
   } else if (c->count == 0) {
     set_cursor(e, c->cursor_before.row, c->cursor_before.col);
+    cancel_change(e);
   } else {
     set_cursor(e, c->last_changed,
                first_non_blank(e->lines.v[c->last_changed]));
-    if (!lines_equal(&c->before, &e->lines)) {
-      record(e, c->before, c->cursor_before);
-      c->before = (Lines){0};
-    }
+    commit_change(e);
     report_substitutions(e, c->count, c->changed_rows);
   }
   confirm_free(c);
@@ -1318,7 +1548,7 @@ static void substitute(Editor *e, Substitute *sub) {
   e->search_forward = true;
   e->hlsearch = true;
 
-  Lines before = lines_copy(&e->lines);
+  begin_change(e);
   Pos cursor_before = {e->row, e->col};
   if (!sub->global) {
     Confirm *c = xcalloc(1, sizeof *c);
@@ -1326,7 +1556,6 @@ static void substitute(Editor *e, Substitute *sub) {
     c->regex = re;
     c->row = first;
     c->last_row = last;
-    c->before = before;
     c->cursor_before = cursor_before;
     c->caps = caps_for(re);
     c->last_changed = -1;
@@ -1367,16 +1596,12 @@ static void substitute(Editor *e, Substitute *sub) {
   u16_free(&out);
   substitute_free(sub);
   if (count == 0) {
+    cancel_change(e);
     error(e, "E486: Pattern not found: %s", regex_pattern(re));
-    lines_free(&before);
     return;
   }
   set_cursor(e, last_row, first_non_blank(e->lines.v[last_row]));
-  if (!lines_equal(&before, &e->lines)) {
-    record(e, before, cursor_before);
-  } else {
-    lines_free(&before);
-  }
+  commit_change(e);
   report_substitutions(e, count, lines);
 }
 
@@ -1392,25 +1617,6 @@ static bool is_writable(const char *path) {
   if (fd < 0) return false;
   close(fd);
   return true;
-}
-
-/// Writes a file we have no write permission for by creating a new file
-/// next to it and renaming it over the original, keeping its mode.
-static bool replace_file(const char *path, const Str *data) {
-  char *target = realpath(path, NULL);
-  if (!target) return false;
-  struct stat st;
-  bool have_mode = stat(target, &st) == 0;
-  char *tmp = xasprintf("%s.%ld.uim-tmp", target, (long)getpid());
-  bool ok = write_file(tmp, data->data ? data->data : "", data->len, true);
-  if (ok) {
-    if (have_mode) chmod(tmp, st.st_mode & 07777);
-    ok = rename(tmp, target) == 0;
-  }
-  if (!ok) unlink(tmp);
-  free(tmp);
-  free(target);
-  return ok;
 }
 
 static bool write_buffer(Editor *e, bool force) {
@@ -1438,17 +1644,12 @@ static bool write_buffer(Editor *e, bool force) {
     str_free(&data);
     return false;
   }
-  bool ok;
-  if (exists && !is_writable(p)) {
-    if (!force) {
-      error(e, "E45: 'readonly' option is set (add ! to override)");
-      str_free(&data);
-      return false;
-    }
-    ok = replace_file(p, &data);
-  } else {
-    ok = write_file(p, data.data ? data.data : "", data.len, true);
+  if (exists && !force && !is_writable(p)) {
+    error(e, "E45: 'readonly' option is set (add ! to override)");
+    str_free(&data);
+    return false;
   }
+  bool ok = write_file(p, data.data ? data.data : "", data.len, true);
   size_t size = data.len;
   str_free(&data);
   if (!ok) {
@@ -1931,6 +2132,9 @@ Editor *editor_new(const char *path, char **message) {
     editor_free(e);
     return NULL;
   }
+  for (int i = 0; i < e->lines.n; i++) {
+    e->total_bytes += line_doc_bytes(e->lines.v[i]);
+  }
   restore_position(e);
   if (colors_error(e->colors)) error(e, "%s", colors_error(e->colors));
   return e;
@@ -1949,7 +2153,7 @@ void editor_free(Editor *e) {
   confirm_free(e->confirm);
   free(e->message);
   register_free(e->reg);
-  lines_free(&e->insert_before);
+  hunks_free(&e->pending_hunks);
   changes_clear(&e->undo);
   free(e->undo.v);
   changes_clear(&e->redo);
@@ -2162,15 +2366,25 @@ static void render_status(const Editor *e, Str *out, int cols) {
   free(right);
 }
 
+static const uint32_t *editor_buffer_line(const void *ctx, int row, int *len) {
+  const Editor *e = ctx;
+  const Line *l = e->lines.v[row];
+  *len = l->len;
+  return l->cp;
+}
+
+static HighlightBuffer highlight_buffer(const Editor *e) {
+  return (HighlightBuffer){
+      .count = e->lines.n,
+      .ctx = e,
+      .line = editor_buffer_line,
+  };
+}
+
 /// Parses the buffer again if it changed since the last time.
 static void update_highlighter(Editor *e) {
   if (e->highlighted == e->version) return;
-  Str text = {0};
-  for (int i = 0; i < e->lines.n; i++) {
-    utf8_encode(&text, e->lines.v[i]->cp, (size_t)e->lines.v[i]->len);
-    str_addc(&text, '\n');
-  }
-  highlighter_update(e->highlighter, text.data, text.len);
+  highlighter_update(e->highlighter, highlight_buffer(e));
   e->highlighted = e->version;
 }
 
@@ -2203,17 +2417,13 @@ void editor_render(Editor *e, Str *out, int rows, int cols) {
   if (e->highlighter && last > first) {
     update_highlighter(e);
     int n = last - first;
-    const uint32_t **cps = xmalloc((size_t)n * sizeof *cps);
-    int *lens = xmalloc((size_t)n * sizeof *lens);
     styles = xmalloc((size_t)n * sizeof *styles);
     for (int i = 0; i < n; i++) {
-      cps[i] = e->lines.v[first + i]->cp;
-      lens[i] = e->lines.v[first + i]->len;
-      styles[i] = xmalloc((size_t)imax(lens[i], 1) * sizeof **styles);
+      int len = e->lines.v[first + i]->len;
+      styles[i] = xmalloc((size_t)imax(len, 1) * sizeof **styles);
     }
-    highlighter_styles(e->highlighter, cps, lens, first, last, styles);
-    free(cps);
-    free(lens);
+    highlighter_styles(e->highlighter, highlight_buffer(e), first, last,
+                       styles);
   }
 
   // Send everything if the terminal's size changed.

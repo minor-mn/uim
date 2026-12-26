@@ -55,13 +55,7 @@ static bool read_lines(const char *path, StrList *out) {
 /// Replaces `path` by a file with `contents`, by a rename.
 static void replace_file(const char *path, const Str *contents) {
   if (!make_parent_dirs(path)) return;
-  char *tmp = xasprintf("%s.%ld.tmp", path, (long)getpid());
-  if (!write_file(tmp, contents->data ? contents->data : "", contents->len,
-                  true) ||
-      rename(tmp, path) != 0) {
-    unlink(tmp);
-  }
-  free(tmp);
+  write_file(path, contents->data ? contents->data : "", contents->len, true);
 }
 
 void history_read(StrList *out) {

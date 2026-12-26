@@ -26,22 +26,30 @@ const Language *language_for_path(const char *path);
 
 typedef struct Highlighter Highlighter;
 
+/// Gives the code points of any row in the buffer (`0 <= row < count`).
+typedef struct {
+  int count;
+  const void *ctx;
+  const uint32_t *(*line)(const void *ctx, int row, int *len);
+} HighlightBuffer;
+
 /// A highlighter for the language of `path` (which may be NULL), or NULL if
 /// there is none for it.
 Highlighter *highlighter_for_path(const char *path, const Colors *colors);
 void highlighter_free(Highlighter *h);
 
-/// Parses the text (the lines as UTF-8, each ended by a line feed), reusing
-/// the previous tree for the part that did not change. The text is then
-/// owned by the highlighter.
-void highlighter_update(Highlighter *h, char *text, size_t len);
+/// Tells the syntax tree about an edit before the next highlighter_update.
+void highlighter_edit(Highlighter *h, const TSInputEdit *edit);
+
+/// Parses the buffer, reusing the previous tree for the parts that did not
+/// change.
+void highlighter_update(Highlighter *h, HighlightBuffer buf);
 
 /// Sets the SGR style of every code point of the rows `first` to `last`
-/// (exclusive), or NULL for none. `lines[i]` and `lens[i]` are the code
-/// points of row `first + i`, which must be what was last passed to
-/// highlighter_update; `styles[i]` has room for `lens[i]` styles.
-void highlighter_styles(Highlighter *h, const uint32_t *const *lines,
-                        const int *lens, int first, int last,
-                        const char ***styles);
+/// (exclusive), or NULL for none. `buf` must hold what was last passed to
+/// highlighter_update; `styles[i]` has room for the code points of row
+/// `first + i`.
+void highlighter_styles(Highlighter *h, HighlightBuffer buf, int first,
+                        int last, const char ***styles);
 
 #endif

@@ -41,24 +41,21 @@ static bool params_are(const uint32_t *r, size_t start, size_t end, char c) {
   return end == start + 1 && r[start] == (uint32_t)c;
 }
 
-bool key_parser_feed(KeyParser *parser, const char *data, size_t data_len,
-                     Keys *keys) {
-  // Decode what is complete, after the bytes kept from the last input.
-  str_add(&parser->bytes, data, data_len);
+static void parse_pending(KeyParser *parser, Keys *keys, bool flush_first_esc) {
   U32 *input = &parser->pending;
-  size_t pending = input->len;
-  size_t used = utf8_decode_stream(input, (const uint8_t *)parser->bytes.data,
-                                   parser->bytes.len);
-  bool decoded = input->len > pending;
-  memmove(parser->bytes.data, parser->bytes.data + used,
-          parser->bytes.len - used);
-  parser->bytes.len -= used;
-
   const uint32_t *r = input->data;
   size_t len = input->len;
   size_t i = 0;
+  if (flush_first_esc && len > 0 && r[0] == 0x1b) {
+    push(keys, KEY_ESC, 0, NULL, 0);
+    i = 1;
+  }
   while (i < len) {
     uint32_t c = r[i];
+    if (c == 0x1b && i + 1 == len && parser->bytes.len == 0) {
+      // Wait briefly in case the rest of an escape sequence arrives next.
+      break;
+    }
     if (c == 0x1b && i + 1 < len && r[i + 1] == 0x5d) {
       // OSC (ESC ]), ended by BEL or ST (ESC \).
       long end = -1;
@@ -92,8 +89,8 @@ bool key_parser_feed(KeyParser *parser, const char *data, size_t data_len,
       size_t j = i + 2;
       while (j < len && r[j] >= 0x20 && r[j] <= 0x3f) j++;
       if (j < len && r[j] >= 0x40 && r[j] <= 0x7e) {
-        if (r[j] == 0x7e && j == i + 5 && r[i + 2] == '2' && r[i + 3] == '0' &&
-            r[i + 4] == '0') {
+        if (r[i + 1] == 0x5b && r[j] == 0x7e && j == i + 5 &&
+            r[i + 2] == '2' && r[i + 3] == '0' && r[i + 4] == '0') {
           long end = index_of_paste_end(r, len, j + 1);
           if (end < 0) break;
           push(keys, KEY_PASTE, 0, r + j + 1, (size_t)end - (j + 1));
@@ -106,9 +103,9 @@ bool key_parser_feed(KeyParser *parser, const char *data, size_t data_len,
           case 0x43: push(keys, KEY_RIGHT, 0, NULL, 0); break;
           case 0x44: push(keys, KEY_LEFT, 0, NULL, 0); break;
           case 0x7e:
-            if (params_are(r, i + 2, j, '5')) {
+            if (r[i + 1] == 0x5b && params_are(r, i + 2, j, '5')) {
               push(keys, KEY_PAGE_UP, 0, NULL, 0);
-            } else if (params_are(r, i + 2, j, '6')) {
+            } else if (r[i + 1] == 0x5b && params_are(r, i + 2, j, '6')) {
               push(keys, KEY_PAGE_DOWN, 0, NULL, 0);
             }
             break;
@@ -116,7 +113,7 @@ bool key_parser_feed(KeyParser *parser, const char *data, size_t data_len,
         i = j + 1;
         continue;
       }
-      if (j == len && r[i + 1] == 0x5b) break;
+      if (j == len) break;
     }
     if (c == 0x1b) {
       push(keys, KEY_ESC, 0, NULL, 0);
@@ -136,5 +133,38 @@ bool key_parser_feed(KeyParser *parser, const char *data, size_t data_len,
     memmove(input->data, input->data + i, (len - i) * sizeof *input->data);
   }
   input->len = len - i;
+}
+
+bool key_parser_feed(KeyParser *parser, const char *data, size_t data_len,
+                     Keys *keys) {
+  // Decode what is complete, after the bytes kept from the last input.
+  str_add(&parser->bytes, data, data_len);
+  U32 *input = &parser->pending;
+  size_t pending = input->len;
+  size_t used = utf8_decode_stream(input, (const uint8_t *)parser->bytes.data,
+                                   parser->bytes.len);
+  bool decoded = input->len > pending;
+  memmove(parser->bytes.data, parser->bytes.data + used,
+          parser->bytes.len - used);
+  parser->bytes.len -= used;
+
+  parse_pending(parser, keys, false);
   return decoded;
+}
+
+bool key_parser_pending_esc(const KeyParser *parser) {
+  const U32 *p = &parser->pending;
+  if (p->len == 0 || p->data[0] != 0x1b) return false;
+  if (p->len == 1) return parser->bytes.len == 0;
+  // OSC 7520 replies and bracketed pastes wait for their own terminators.
+  if (p->data[1] == 0x5d) return false;
+  static const uint32_t paste_start[] = {0x1b, 0x5b, '2', '0', '0', 0x7e};
+  if (p->len >= 6 && memcmp(p->data, paste_start, sizeof paste_start) == 0) {
+    return false;
+  }
+  return true;
+}
+
+void key_parser_flush_esc(KeyParser *parser, Keys *keys) {
+  parse_pending(parser, keys, true);
 }

@@ -33,8 +33,9 @@ struct Highlighter {
   const char **capture_styles;
   Pattern *patterns;
   TSTree *tree;
-  char *text;
-  size_t text_len;
+  Str chunk;
+  int chunk_row;
+  Str scratch;
 };
 
 static bool is_string(const TSQueryPredicateStep *step) {
@@ -131,6 +132,7 @@ static Highlighter *highlighter_new(const Language *language,
   ts_parser_set_language(h->parser, ts_language);
   h->query = query;
   h->cursor = ts_query_cursor_new();
+  h->chunk_row = -1;
 
   uint32_t captures = ts_query_capture_count(query);
   h->capture_styles = xcalloc(captures, sizeof *h->capture_styles);
@@ -167,64 +169,64 @@ void highlighter_free(Highlighter *h) {
   free(h->patterns);
   free(h->capture_styles);
   if (h->tree) ts_tree_delete(h->tree);
-  free(h->text);
+  str_free(&h->chunk);
+  str_free(&h->scratch);
   ts_query_cursor_delete(h->cursor);
   ts_query_delete(h->query);
   ts_parser_delete(h->parser);
   free(h);
 }
 
-static TSPoint point_at(const char *text, size_t offset) {
-  uint32_t row = 0;
-  size_t line_start = 0;
-  for (size_t i = 0; i < offset; i++) {
-    if (text[i] == '\n') {
-      row++;
-      line_start = i + 1;
-    }
-  }
-  return (TSPoint){row, (uint32_t)(offset - line_start)};
+void highlighter_edit(Highlighter *h, const TSInputEdit *edit) {
+  if (h && h->tree) ts_tree_edit(h->tree, edit);
 }
 
-/// Tells the old tree which byte range changed between the old text and
-/// the new one.
-static void edit_tree(Highlighter *h, const char *text, size_t len) {
-  const char *old = h->text;
-  size_t old_len = h->text_len;
-  size_t limit = old_len < len ? old_len : len;
-  size_t prefix = 0;
-  while (prefix < limit && old[prefix] == text[prefix]) prefix++;
-  size_t suffix = 0;
-  while (suffix < limit - prefix &&
-         old[old_len - 1 - suffix] == text[len - 1 - suffix]) {
-    suffix++;
+static const Str *encode_row(Highlighter *h, HighlightBuffer buf, int row) {
+  if (h->chunk_row != row) {
+    str_clear(&h->chunk);
+    int len = 0;
+    const uint32_t *cp = buf.line(buf.ctx, row, &len);
+    utf8_encode(&h->chunk, cp, (size_t)len);
+    str_addc(&h->chunk, '\n');
+    h->chunk_row = row;
   }
-  if (prefix == old_len && prefix == len) return;
-  // Keep the edit on UTF-8 character boundaries. The end of the old text, as
-  // when lines are added after the last one, is always a boundary.
-  while (prefix > 0 && prefix < old_len && (old[prefix] & 0xc0) == 0x80) {
-    prefix--;
+  return &h->chunk;
+}
+
+typedef struct {
+  Highlighter *h;
+  HighlightBuffer buf;
+} ParsePayload;
+
+static const char *read_buffer_chunk(void *payload, uint32_t byte_index,
+                                     TSPoint position, uint32_t *bytes_read) {
+  (void)byte_index;
+  ParsePayload *p = payload;
+  if ((int)position.row < 0 || (int)position.row >= p->buf.count) {
+    *bytes_read = 0;
+    return "";
   }
-  while (suffix > 0 && (old[old_len - suffix] & 0xc0) == 0x80) suffix--;
-  TSInputEdit edit = {
-      .start_byte = (uint32_t)prefix,
-      .old_end_byte = (uint32_t)(old_len - suffix),
-      .new_end_byte = (uint32_t)(len - suffix),
-      .start_point = point_at(old, prefix),
-      .old_end_point = point_at(old, old_len - suffix),
-      .new_end_point = point_at(text, len - suffix),
+  const Str *line = encode_row(p->h, p->buf, (int)position.row);
+  if (position.column >= line->len) {
+    *bytes_read = 0;
+    return "";
+  }
+  *bytes_read = (uint32_t)(line->len - position.column);
+  return line->data + position.column;
+}
+
+void highlighter_update(Highlighter *h, HighlightBuffer buf) {
+  h->chunk_row = -1;
+  ParsePayload payload = {h, buf};
+  TSInput input = {
+      .payload = &payload,
+      .read = read_buffer_chunk,
+      .encoding = TSInputEncodingUTF8,
+      .decode = NULL,
   };
-  ts_tree_edit(h->tree, &edit);
-}
-
-void highlighter_update(Highlighter *h, char *text, size_t len) {
-  if (h->tree) edit_tree(h, text, len);
-  TSTree *tree = ts_parser_parse_string(h->parser, h->tree, text, (uint32_t)len);
+  TSTree *tree = ts_parser_parse(h->parser, h->tree, input);
   if (h->tree) ts_tree_delete(h->tree);
   h->tree = tree;
-  free(h->text);
-  h->text = text;
-  h->text_len = len;
 }
 
 static bool test_predicate(const Predicate *p, const char *text, size_t len) {
@@ -259,7 +261,40 @@ static bool test_predicate(const Predicate *p, const char *text, size_t len) {
   return false;
 }
 
-static bool predicates_hold(const Highlighter *h, const TSQueryMatch *m) {
+static const char *node_text(Highlighter *h, HighlightBuffer buf, TSNode node,
+                             size_t *out_len) {
+  TSPoint from = ts_node_start_point(node);
+  TSPoint to = ts_node_end_point(node);
+  if ((int)from.row >= buf.count || from.row > to.row ||
+      (from.row == to.row && from.column >= to.column)) {
+    *out_len = 0;
+    return "";
+  }
+  if (from.row == to.row) {
+    const Str *line = encode_row(h, buf, (int)from.row);
+    size_t s = from.column < line->len ? from.column : line->len;
+    size_t e = to.column < line->len ? to.column : line->len;
+    *out_len = e > s ? e - s : 0;
+    return line->data + s;
+  }
+  str_clear(&h->scratch);
+  uint32_t last_row =
+      (int)to.row < buf.count ? to.row : (uint32_t)(buf.count - 1);
+  for (uint32_t r = from.row; r <= last_row; r++) {
+    if (r == to.row && to.column == 0) break;
+    const Str *line = encode_row(h, buf, (int)r);
+    size_t s =
+        r == from.row ? (from.column < line->len ? from.column : line->len) : 0;
+    size_t e =
+        r == to.row ? (to.column < line->len ? to.column : line->len) : line->len;
+    if (e > s) str_add(&h->scratch, line->data + s, e - s);
+  }
+  *out_len = h->scratch.len;
+  return str_cstr(&h->scratch);
+}
+
+static bool predicates_hold(Highlighter *h, HighlightBuffer buf,
+                            const TSQueryMatch *m) {
   const Pattern *pattern = &h->patterns[m->pattern_index];
   if (pattern->disabled) return false;
   for (uint32_t k = 0; k < pattern->count; k++) {
@@ -267,28 +302,33 @@ static bool predicates_hold(const Highlighter *h, const TSQueryMatch *m) {
     for (uint16_t i = 0; i < m->capture_count; i++) {
       const TSQueryCapture *capture = &m->captures[i];
       if (capture->index != p->capture_id) continue;
-      uint32_t start = ts_node_start_byte(capture->node);
-      uint32_t end = ts_node_end_byte(capture->node);
-      if (end > h->text_len) end = (uint32_t)h->text_len;
-      if (start > end) start = end;
-      if (!test_predicate(p, h->text + start, end - start)) return false;
+      size_t len = 0;
+      const char *text = node_text(h, buf, capture->node, &len);
+      if (!test_predicate(p, text, len)) return false;
     }
   }
   return true;
 }
 
 static int utf8_len(uint32_t r) {
-  return r < 0x80 ? 1 : r < 0x800 ? 2 : r < 0x10000 ? 3 : 4;
+  return r < 0x80 ? 1 : r < 0x800 ? 2 : (r < 0x10000 || r > 0x10ffff) ? 3 : 4;
 }
 
-void highlighter_styles(Highlighter *h, const uint32_t *const *lines,
-                        const int *lens, int first, int last,
-                        const char ***styles) {
+void highlighter_styles(Highlighter *h, HighlightBuffer buf, int first,
+                        int last, const char ***styles) {
+  h->chunk_row = -1;
   int rows = last - first;
+  int *lens = rows > 0 ? xmalloc((size_t)rows * sizeof *lens) : NULL;
   for (int i = 0; i < rows; i++) {
-    for (int c = 0; c < lens[i]; c++) styles[i][c] = NULL;
+    int len = 0;
+    buf.line(buf.ctx, first + i, &len);
+    lens[i] = len;
+    for (int c = 0; c < len; c++) styles[i][c] = NULL;
   }
-  if (!h->tree || first >= last) return;
+  if (!h->tree || first >= last) {
+    free(lens);
+    return;
+  }
 
   // Byte offset (within its line) of each code point.
   uint32_t **offsets = xmalloc((size_t)rows * sizeof *offsets);
@@ -297,16 +337,27 @@ void highlighter_styles(Highlighter *h, const uint32_t *const *lines,
   int64_t **sizes = xmalloc((size_t)rows * sizeof *sizes);
   int32_t **patterns = xmalloc((size_t)rows * sizeof *patterns);
   for (int i = 0; i < rows; i++) {
-    size_t n = (size_t)lens[i];
-    offsets[i] = xmalloc(n * sizeof **offsets);
-    sizes[i] = xmalloc(n * sizeof **sizes);
-    patterns[i] = xmalloc(n * sizeof **patterns);
+    int len = 0;
+    const uint32_t *cp = buf.line(buf.ctx, first + i, &len);
+    size_t alloc = len > 0 ? (size_t)len : 1;
+    offsets[i] = xmalloc(alloc * sizeof **offsets);
+    sizes[i] = xmalloc(alloc * sizeof **sizes);
+    patterns[i] = xmalloc(alloc * sizeof **patterns);
     uint32_t b = 0;
-    for (size_t c = 0; c < n; c++) {
+    for (int c = 0; c < len; c++) {
       offsets[i][c] = b;
-      b += (uint32_t)utf8_len(lines[i][c]);
       sizes[i][c] = -1;
       patterns[i][c] = -1;
+      uint32_t ch = cp[c];
+      if (is_hi_surrogate(ch) && c + 1 < len && is_lo_surrogate(cp[c + 1])) {
+        c++;
+        offsets[i][c] = b;
+        sizes[i][c] = -1;
+        patterns[i][c] = -1;
+        b += 4;
+      } else {
+        b += (uint32_t)utf8_len(ch);
+      }
     }
   }
 
@@ -316,7 +367,7 @@ void highlighter_styles(Highlighter *h, const uint32_t *const *lines,
   TSQueryMatch m;
   uint32_t index;
   while (ts_query_cursor_next_capture(h->cursor, &m, &index)) {
-    if (!predicates_hold(h, &m)) {
+    if (!predicates_hold(h, buf, &m)) {
       ts_query_cursor_remove_match(h->cursor, m.id);
       continue;
     }
@@ -366,4 +417,5 @@ void highlighter_styles(Highlighter *h, const uint32_t *const *lines,
   free(offsets);
   free(sizes);
   free(patterns);
+  free(lens);
 }
