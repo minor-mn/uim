@@ -4,14 +4,18 @@
 #
 #   python3 test/run.py build/uim [name ...]
 import base64
+import ctypes
+import ctypes.util
 import fcntl
 import os
 import pty
 import re
+import resource
 import select
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -56,17 +60,22 @@ def split_keys(text):
     return pieces
 
 
-def run(arg, steps, terminal=None, rows=24, cols=80):
+def run(arg, steps, terminal=None, rows=24, cols=80, extra_env=None,
+        preexec=None, rusage_out=None):
     """Types `steps` (a string of keys, or a list of byte strings written as
-    they are, numbers of seconds to wait and ('resize', rows, cols)) and
-    returns what uim wrote."""
+    they are, numbers of seconds to wait, ('resize', rows, cols) and
+    ('raw', bytes, wait_seconds)) and returns what uim wrote."""
     terminal = terminal or Terminal(True)
     if isinstance(steps, str):
         steps = split_keys(steps)
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(HOME)
+        if preexec:
+            preexec()
         env = {'HOME': HOME, 'TERM': 'xterm-256color', 'PATH': os.environ['PATH']}
+        if extra_env:
+            env.update(extra_env)
         os.execve(BINARY, [BINARY] + ([arg] if arg else []), env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
     out = bytearray()
@@ -103,16 +112,24 @@ def run(arg, steps, terminal=None, rows=24, cols=80):
     for step in steps:
         if isinstance(step, (int, float)):
             pump(step)
-        elif isinstance(step, tuple):
+        elif isinstance(step, tuple) and step[0] == 'resize':
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', step[1], step[2], 0, 0))
             pump(0.2)
+        elif isinstance(step, tuple) and step[0] == 'raw':
+            os.write(fd, step[1])
+            if step[2] > 0:
+                pump(step[2])
         else:
             os.write(fd, step)
             pump(0.05)
     exited = False
     for _ in range(40):
-        if os.waitpid(pid, os.WNOHANG)[0]:
+        waited_pid, _, ru = os.wait4(pid, os.WNOHANG)
+        if waited_pid:
             exited = True
+            if rusage_out is not None:
+                rss = ru.ru_maxrss if sys.platform == 'darwin' else ru.ru_maxrss * 1024
+                rusage_out.append(rss)
             break
         pump(0.05)
     if not exited:
@@ -469,6 +486,267 @@ def readonly_and_directory():
     os.makedirs(subdir, exist_ok=True)
     out, exited = run('adir', '')
     assert exited and b'Is a directory' in out
+
+
+def _set_xattr(path, name, value):
+    libc_name = ctypes.util.find_library('c')
+    if not libc_name:
+        return False
+    libc = ctypes.CDLL(libc_name, use_errno=True)
+    p = path.encode()
+    n = name.encode()
+    if sys.platform == 'darwin':
+        r = libc.setxattr(p, n, value, len(value), 0, 0)
+    else:
+        r = libc.setxattr(p, n, value, len(value), 0)
+    return r == 0
+
+
+def _get_xattr(path, name):
+    libc_name = ctypes.util.find_library('c')
+    if not libc_name:
+        return None
+    libc = ctypes.CDLL(libc_name, use_errno=True)
+    p = path.encode()
+    n = name.encode()
+    buf = ctypes.create_string_buffer(256)
+    if sys.platform == 'darwin':
+        sz = libc.getxattr(p, n, buf, 256, 0, 0)
+    else:
+        sz = libc.getxattr(p, n, buf, 256)
+    if sz < 0:
+        return None
+    return buf.raw[:sz]
+
+
+@test
+def safe_save_and_metadata():
+    # Mid-write I/O failure (EFBIG via RLIMIT_FSIZE) leaves original file intact.
+    orig = ('A' * 79 + '\n') * 30  # 2400 bytes
+    write('safe.txt', orig)
+    forget_position()
+
+    def limit_1kb():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+    out, exited = run('safe.txt', 'iCHANGED' + ESC + ':w' + CR + ':q' + CR + ':q!' + CR,
+                      preexec=limit_1kb)
+    assert exited and b'E212' in out and b'E37' in out
+    eq(read('safe.txt'), orig)
+    assert not [f for f in os.listdir(HOME) if '.uim-tmp' in f]
+
+    # Hard-linked file: inode is preserved on normal save, and mid-write growth
+    # failure leaves both links completely untouched.
+    h1 = os.path.join(HOME, 'hard1.txt')
+    h2 = os.path.join(HOME, 'hard2.txt')
+    for p in [h1, h2]:
+        if os.path.exists(p):
+            os.remove(p)
+    write('hard1.txt', orig)
+    os.link(h1, h2)
+    ino_before = os.stat(h1).st_ino
+
+    def limit_2500b():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (2500, 2500))
+
+    forget_position()
+    extra = 'B' * 300
+    out, exited = run('hard1.txt', 'i' + extra + ESC + ':w' + CR + ':q' + CR + ':q!' + CR,
+                      preexec=limit_2500b)
+    assert exited and b'E212' in out and b'E37' in out
+    eq(read('hard1.txt'), orig)
+    eq(read('hard2.txt'), orig)
+    assert os.stat(h1).st_ino == ino_before == os.stat(h2).st_ino
+
+    forget_position()
+    out, exited = run('hard1.txt', 'iOK-' + ESC + ':wq' + CR)
+    assert exited
+    assert os.stat(h1).st_ino == ino_before == os.stat(h2).st_ino
+    eq(read('hard2.txt'), 'OK-' + orig)
+
+    # Symlinks (existing target and dangling target) stay symlinks.
+    write('real.txt', 'hello\n')
+    sym = os.path.join(HOME, 'sym.txt')
+    if os.path.lexists(sym):
+        os.remove(sym)
+    os.symlink('real.txt', sym)
+    forget_position()
+    out, exited = run('sym.txt', 'i!' + ESC + ':wq' + CR)
+    assert exited and os.path.islink(sym)
+    eq(read('real.txt'), '!hello\n')
+
+    dsym = os.path.join(HOME, 'dsym.txt')
+    dtarget = os.path.join(HOME, 'dtarget.txt')
+    for p in [dsym, dtarget]:
+        if os.path.lexists(p):
+            os.remove(p)
+    os.symlink('dtarget.txt', dsym)
+    out, exited = run('dsym.txt', 'inew' + ESC + ':wq' + CR)
+    assert exited and os.path.islink(dsym)
+    eq(read('dtarget.txt'), 'new\n')
+
+    # Permissions and extended attributes are preserved across atomic replacement.
+    meta = os.path.join(HOME, 'meta.txt')
+    write('meta.txt', 'before\n')
+    os.chmod(meta, 0o640)
+    has_xattr = _set_xattr(meta, 'user.uim_test', b'keep-me')
+    forget_position()
+    out, exited = run('meta.txt', 'iafter-' + ESC + ':wq' + CR)
+    assert exited
+    eq(read('meta.txt'), 'after-before\n')
+    assert os.stat(meta).st_mode & 0o777 == 0o640
+    if has_xattr:
+        eq(_get_xattr(meta, 'user.uim_test'), b'keep-me')
+
+    # Writable file inside a read-only directory saves cleanly via safe in-place fallback.
+    rodir = os.path.join(HOME, 'rodir')
+    os.makedirs(rodir, exist_ok=True)
+    write('rodir/in.txt', 'old\n')
+    os.chmod(rodir, 0o555)
+    try:
+        forget_position()
+        out, exited = run('rodir/in.txt', 'inew-' + ESC + ':wq' + CR)
+        assert exited
+        eq(read('rodir/in.txt'), 'new-old\n')
+    finally:
+        os.chmod(rodir, 0o755)
+
+
+@test
+def fsync_failure_is_reported():
+    cc = shutil.which('cc')
+    assert cc, 'cc is required for fsync interpose test'
+    src = os.path.join(HOME, 'fail_fsync.c')
+    ext = '.dylib' if sys.platform == 'darwin' else '.so'
+    lib = os.path.abspath(os.path.join(HOME, 'fail_fsync' + ext))
+    with open(src, 'w') as f:
+        if sys.platform == 'darwin':
+            f.write(
+                '#include <errno.h>\n'
+                '#include <unistd.h>\n'
+                'static int fail_fsync(int fd) { (void)fd; errno = EIO; return -1; }\n'
+                '__attribute__((used, section("__DATA,__interpose")))\n'
+                'static struct { const void *n; const void *o; } interpose = {\n'
+                '    fail_fsync, fsync\n'
+                '};\n'
+            )
+        else:
+            f.write(
+                '#include <errno.h>\n'
+                'int fsync(int fd) { (void)fd; errno = EIO; return -1; }\n'
+            )
+    subprocess.check_call([cc, '-shared', '-fPIC', src, '-o', lib])
+    env_key = 'DYLD_INSERT_LIBRARIES' if sys.platform == 'darwin' else 'LD_PRELOAD'
+
+    write('fsync.txt', 'intact\n')
+    forget_position()
+    # :w fails because fsync returns EIO, so :q must refuse with E37 and file stays intact.
+    out, exited = run('fsync.txt', 'iBROKEN' + ESC + ':w' + CR + ':q' + CR + ':q!' + CR,
+                      extra_env={env_key: lib})
+    assert exited
+    assert b'E212' in out and b'E37' in out
+    eq(read('fsync.txt'), 'intact\n')
+    assert not [f for f in os.listdir(HOME) if '.uim-tmp' in f]
+
+
+@test
+def crlf_paste_and_split_escape():
+    # CRLF bracketed paste in insert mode and normal mode does not add extra blank lines.
+    eq(edit('', [b'i\x1b[200~a\r\nb\x1b[201~\x1b:wq\r']), 'a\nb\n')
+    eq(edit('z\n', [b'\x1b[200~a\r\nb\r\n\x1b[201~:wq\r']), 'a\nb\nz\n')
+
+    # Split ESC [ D (Left arrow) in insert mode stays in insert mode instead of firing ESC.
+    write('a.txt', 'abc\n')
+    forget_position()
+    out, exited = run('a.txt', [
+        ('raw', b'iX', 0.05),
+        ('raw', b'\x1b', 0.01),
+        ('raw', b'[DZ', 0.05),
+        ('raw', b'\x1b', 0.08),
+        ('raw', b':wq\r', 0.05),
+    ])
+    assert exited
+    eq(read('a.txt'), 'ZXabc\n')
+
+    # Split SS3 Left arrow (ESC O D) split into three reads.
+    write('a.txt', 'abc\n')
+    forget_position()
+    out, exited = run('a.txt', [
+        ('raw', b'iX', 0.05),
+        ('raw', b'\x1b', 0.01),
+        ('raw', b'O', 0.01),
+        ('raw', b'DZ', 0.05),
+        ('raw', b'\x1b', 0.08),
+        ('raw', b':wq\r', 0.05),
+    ])
+    assert exited
+    eq(read('a.txt'), 'ZXabc\n')
+
+
+@test
+def differential_undo_and_incremental_highlight():
+    # Typing and backspacing back to original in insert mode records no undo entry (:q works).
+    write('a.txt', 'hello\n')
+    forget_position()
+    out, exited = run('a.txt', 'ix' + BS + ESC + ':q' + CR)
+    assert exited and b'E37' not in out
+
+    # Multi-hunk insert session (editing disjoint rows) and global substitute undo/redo.
+    eq(edit('1\n2\n3\n4\n5\n',
+            'iA' + ESC + ':%s/^[24]$/<$&>/g' + CR + 'u' + ':wq' + CR),
+       'A1\n2\n3\n4\n5\n')
+    eq(edit('1\n2\n3\n4\n5\n',
+            'iA' + ESC + ':%s/^[24]$/<$&>/g' + CR + 'u' + REDO + ':wq' + CR),
+       'A1\n<2>\n3\n<4>\n5\n')
+    eq(edit('1\n2\n3\n',
+            'iA' + DOWN * 2 + 'B' + ESC + 'u:wq' + CR),
+       '1\n2\n3\n')
+    eq(edit('1\n2\n3\n',
+            'iA' + DOWN * 2 + 'B' + ESC + 'u' + REDO + ':wq' + CR),
+       'A1\n2\n3B\n')
+
+    # Large file (20,000 lines) with 200 single-char changes uses differential
+    # undo (tiny RSS growth vs >100 MB with full-array snapshots) and
+    # incrementally highlights C syntax accurately.
+    big_c = ''.join('int var_%d = %d;\n' % (i, i) for i in range(20000))
+    write('big.c', big_c)
+    forget_position()
+    rss_base = []
+    out, exited = run('big.c', [b':q\r'], rusage_out=rss_base)
+    assert exited and rss_base
+
+    forget_position()
+    rss_edited = []
+    edits = b'x' * 20 + (b'\x1b[B' + b'x' * 20) * 9  # 200 edits across 10 lines
+    undos = b'u' * 200
+    t0 = time.time()
+    out, exited = run('big.c', [edits, undos, b':q\r'], rusage_out=rss_edited)
+    elapsed = time.time() - t0
+    assert exited and b'E37' not in out, out[-300:]
+    assert rss_edited and rss_edited[0] - rss_base[0] < 16 * 1024 * 1024, (
+        'Undo RSS growth too high: %d -> %d' % (rss_base[0], rss_edited[0]))
+    assert elapsed < 5.0, 'slow incremental highlight/undo: %.2fs' % elapsed
+
+    forget_position()
+    out, exited = run('big.c', [b'x' * 5, b'u' * 5, b'\x12' * 5, b':wq\r'])
+    assert exited
+    assert read('big.c').startswith(b'ar_0 = 0;\n')
+
+    # Incremental syntax highlighting updates colors across edits, multi-byte UTF-8, and undo/redo.
+    write('.config/uim/color.json5', '{"keyword": "1;31", "comment": "1;32"}')
+    try:
+        write('inc.c', '/* 日本語 😀 */ foo;\nint x = 1;\n')
+        forget_position()
+        out, exited = run('inc.c',
+                          RIGHT * 12 + 'v' + RIGHT * 2 + 'd' + 'ireturn' + ESC + ':wq' + CR)
+        assert exited
+        eq(read('inc.c'), '/* 日本語 😀 */ return;\nint x = 1;\n')
+        assert b'\x1b[1;31meturn' in out or b'\x1b[1;31mreturn' in out
+    finally:
+        if os.path.exists(os.path.join(HOME, '.config/uim/color.json5')):
+            os.remove(os.path.join(HOME, '.config/uim/color.json5'))
 
 
 def main():

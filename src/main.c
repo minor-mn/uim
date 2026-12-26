@@ -42,6 +42,7 @@ static void write_text(const char *text) { write_all(text, strlen(text)); }
 static void terminal_enter(void) {
   tcgetattr(STDIN_FILENO, &saved_termios);
   struct termios raw = saved_termios;
+  raw.c_iflag &= ~(tcflag_t)(ICRNL | INLCR | IGNCR);
   raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ECHONL);
   raw.c_cc[VMIN] = 1;
   raw.c_cc[VTIME] = 0;
@@ -99,6 +100,8 @@ static void finish(void) {
 // Gives up on a request to the shared register after a while, such as when
 // uim runs outside fm-ee2e and nothing answers.
 #define REGISTER_TIMEOUT_MS 2000
+// How long a lone Esc waits for trailing escape-sequence bytes.
+#define ESC_TIMEOUT_MS 50
 static bool timer_active;
 static long long timer_deadline;
 static int timer_request = -1;
@@ -156,14 +159,22 @@ int main(int argc, char **argv) {
   flush();
 
   KeyParser parser = {{0}, {0}};
+  bool esc_timer_active = false;
+  long long esc_deadline = 0;
   static char buffer[65536];
   for (;;) {
     struct pollfd fds[2] = {{STDIN_FILENO, POLLIN, 0},
                             {signal_pipe[0], POLLIN, 0}};
     int timeout = -1;
+    long long now = now_ms();
     if (timer_active) {
-      long long left = timer_deadline - now_ms();
+      long long left = timer_deadline - now;
       timeout = left < 0 ? 0 : (int)left;
+    }
+    if (esc_timer_active) {
+      long long left = esc_deadline - now;
+      int esc_timeout = left < 0 ? 0 : (int)left;
+      if (timeout < 0 || esc_timeout < timeout) timeout = esc_timeout;
     }
     int ready = poll(fds, 2, timeout);
     if (ready < 0) {
@@ -196,10 +207,33 @@ int main(int argc, char **argv) {
         if (editor_quit(editor)) finish();
       }
       keys_free(&keys);
+      if (key_parser_pending_esc(&parser)) {
+        esc_timer_active = true;
+        esc_deadline = now_ms() + ESC_TIMEOUT_MS;
+      } else {
+        esc_timer_active = false;
+      }
       if (decoded) {
         watch_register();
         draw();
       }
+    }
+
+    if (esc_timer_active && now_ms() >= esc_deadline) {
+      Keys keys = {0};
+      key_parser_flush_esc(&parser, &keys);
+      for (size_t i = 0; i < keys.len; i++) {
+        editor_handle_key(editor, &keys.data[i]);
+        if (editor_quit(editor)) finish();
+      }
+      keys_free(&keys);
+      if (key_parser_pending_esc(&parser)) {
+        esc_deadline = now_ms() + ESC_TIMEOUT_MS;
+      } else {
+        esc_timer_active = false;
+      }
+      watch_register();
+      draw();
     }
 
     if (timer_active && now_ms() >= timer_deadline) {

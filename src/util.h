@@ -71,6 +71,9 @@ size_t utf8_decode_stream(U32 *out, const uint8_t *data, size_t len);
 /// one character; other surrogates become U+FFFD.
 void utf8_encode(Str *out, const uint32_t *cps, size_t len);
 
+/// Number of bytes `utf8_encode` produces for `cps`.
+size_t utf8_encoded_len(const uint32_t *cps, size_t len);
+
 /// As utf8_encode, but with every code point above U+FFFF as two surrogates
 /// of three bytes each (CESU-8).
 void cesu8_encode(Str *out, const uint32_t *cps, size_t len);
